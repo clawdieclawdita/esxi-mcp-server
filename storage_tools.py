@@ -31,10 +31,30 @@ def _powered_off(vm):
         raise ValueError('This disk operation requires a powered-off VM')
 
 
-def add_virtual_disk(manager, vm_name, controller_key, disk_name, capacity_gb, thin=True, confirm=False, dry_run=True):
+DISK_MODES = ['persistent', 'independent_persistent', 'independent_nonpersistent']
+
+
+def _check_mount(vm, ds, write=False):
+    host = vm.runtime.host
+    mounts = [m.mountInfo for m in (ds.host or []) if m.key == host]
+    if len(mounts) != 1 or not mounts[0].mounted or not mounts[0].accessible:
+        raise ValueError('Datastore must be mounted and accessible on the VM host')
+    if write and mounts[0].accessMode != 'readWrite':
+        raise ValueError('Datastore must be writable on the VM host')
+
+
+def add_virtual_disk(manager, vm_name, controller_key, disk_name, capacity_gb, datastore,
+                     unit_number, disk_mode, thin, confirm=False, dry_run=True):
     _flags(confirm, dry_run)
     if type(capacity_gb) is not int or not 1 <= capacity_gb <= 65536:
         raise ValueError('capacity_gb must be an integer from 1 to 65536')
+    _nonempty(datastore, 'datastore')
+    if re.search(r'[\[\]/\\\x00-\x1f]', datastore) or datastore in ('.', '..'):
+        raise ValueError('Invalid datastore name')
+    if type(unit_number) is not int or not 0 <= unit_number <= 15:
+        raise ValueError('unit_number must be a SCSI slot from 0 to 15')
+    if disk_mode not in DISK_MODES:
+        raise ValueError(f'disk_mode must be one of {DISK_MODES}')
     if type(thin) is not bool:
         raise ValueError('thin must be boolean')
     if not isinstance(disk_name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\.vmdk', disk_name):
@@ -45,33 +65,43 @@ def add_virtual_disk(manager, vm_name, controller_key, disk_name, capacity_gb, t
         raise ValueError('Cannot add a disk while VM snapshots exist')
     controller = _device(vm, controller_key, vim.vm.device.VirtualSCSIController)
     match = re.fullmatch(r'\[([^\]]+)\] (.+)/[^/]+\.vmx', vm.config.files.vmPathName)
-    if not match or any(part in ('', '.', '..') for part in match.group(2).split('/')):
+    if not match or '\\' in match.group(2) or any(part in ('', '.', '..') for part in match.group(2).split('/')):
         raise ValueError('VM home datastore path is unavailable or invalid')
-    datastore = _datastore(manager, match.group(1))
-    if not datastore.summary.accessible:
-        raise ValueError('VM home datastore is inaccessible')
-    file_name = f'[{match.group(1)}] {match.group(2)}/{disk_name}'
+    ds = _datastore(manager, datastore)
+    _check_mount(vm, ds, write=True)
+    summary = ds.summary
+    if not summary.accessible or summary.maintenanceMode not in (None, 'normal'):
+        raise ValueError('Datastore unavailable or in maintenance')
+    size = capacity_gb * 1024**3
+    if summary.freeSpace is None or size > summary.freeSpace:
+        raise ValueError('Insufficient free space for full disk capacity')
+    info = ds.info
+    if any(limit and size > limit for limit in (info.maxVirtualDiskCapacity, info.maxFileSize)):
+        raise ValueError('Disk capacity exceeds datastore limit')
+    if thin and not ds.capability.perFileThinProvisioningSupported:
+        raise ValueError('Datastore does not advertise per-file thin provisioning')
+    file_name = f'[{datastore}] {match.group(2)}/{disk_name}'
     layout = vm.layoutEx
     if layout is None:
         raise ValueError('VM file layout unavailable; cannot check filename collision')
     if any(f.name == file_name for f in (layout.file or [])):
         raise ValueError('Disk filename already exists in VM file layout')
     used = {d.unitNumber for d in vm.config.hardware.device if d.controllerKey == controller.key}
-    free = next((unit for unit in range(16) if unit != 7 and unit not in used), None)
-    if free is None:
-        raise ValueError('No free SCSI unit on the selected controller')
-    result = {'vm': vm_name, 'controller_key': controller_key, 'unit_number': free,
-              'file': file_name, 'capacity_gb': capacity_gb, 'thin': thin, 'dry_run': dry_run,
-              'warning': 'File creation may fail if the name exists outside the VM file layout.'}
-    if dry_run:
-        return result
-    backing = vim.vm.device.VirtualDisk.FlatVer2BackingInfo(fileName=file_name, datastore=datastore,
-                                                             diskMode='persistent', thinProvisioned=thin)
-    disk = vim.vm.device.VirtualDisk(key=-1, controllerKey=controller_key, unitNumber=free,
+    if unit_number in used or unit_number in (7, controller.scsiCtlrUnitNumber):
+        raise ValueError('unit_number is occupied or reserved on this SCSI controller')
+    result = {'vm': vm_name, 'controller_key': controller_key, 'unit_number': unit_number,
+              'datastore': datastore, 'disk_mode': disk_mode, 'file': file_name,
+              'capacity_gb': capacity_gb, 'thin': thin, 'dry_run': dry_run,
+              'warning': 'Destination directory and collisions outside VM layout are checked by ESXi.'}
+    if disk_mode == 'independent_nonpersistent':
+        result['warning'] += ' Disk changes are discarded on power-off or reset.'
+    backing = vim.vm.device.VirtualDisk.FlatVer2BackingInfo(fileName=file_name, datastore=ds,
+                                                            diskMode=disk_mode, thinProvisioned=thin)
+    disk = vim.vm.device.VirtualDisk(key=-1, controllerKey=controller_key, unitNumber=unit_number,
                                      backing=backing, capacityInKB=capacity_gb * 1024 * 1024)
     change = vim.vm.device.VirtualDeviceSpec(operation=vim.vm.device.VirtualDeviceSpec.Operation.add,
         fileOperation=vim.vm.device.VirtualDeviceSpec.FileOperation.create, device=disk)
-    return _task(vm, change, result)
+    return result if dry_run else _task(vm, change, result)
 
 
 def expand_virtual_disk(manager, vm_name, device_key, capacity_gb, confirm=False, dry_run=True):
@@ -128,24 +158,27 @@ def _iso_path(manager, iso_path):
     return datastore
 
 
-def mount_iso(manager, vm_name, device_key, iso_path, confirm=False, dry_run=True):
+def mount_iso(manager, vm_name, device_key, iso_path, start_connected, connected,
+              allow_guest_control, confirm=False, dry_run=True):
     _flags(confirm, dry_run)
+    if any(type(flag) is not bool for flag in (start_connected, connected, allow_guest_control)):
+        raise ValueError('start_connected, connected and allow_guest_control must be booleans')
     datastore = _iso_path(manager, iso_path)
     vm = _vm(manager, vm_name)
+    state = str(vm.runtime.powerState)
+    if state not in ('poweredOn', 'poweredOff') or (connected and state != 'poweredOn'):
+        raise ValueError('VM must be on or off; connected=true requires a powered-on VM')
+    _check_mount(vm, datastore)
     cd = _device(vm, device_key, vim.vm.device.VirtualCdrom)
     result = {'vm': vm_name, 'device_key': device_key, 'iso_path': iso_path, 'dry_run': dry_run,
+              'start_connected': start_connected, 'connected': connected, 'allow_guest_control': allow_guest_control,
               'warning': 'ISO existence and media readability are validated by ESXi when the task runs.'}
-    if dry_run:
-        return result
     device = copy.deepcopy(cd)
     device.backing = vim.vm.device.VirtualCdrom.IsoBackingInfo(fileName=iso_path, datastore=datastore)
-    if device.connectable is None:
-        device.connectable = vim.vm.device.VirtualDevice.ConnectInfo()
-    device.connectable.startConnected = True
-    device.connectable.connected = str(vm.runtime.powerState) == 'poweredOn'
-    device.connectable.allowGuestControl = True
+    device.connectable = vim.vm.device.VirtualDevice.ConnectInfo(
+        startConnected=start_connected, connected=connected, allowGuestControl=allow_guest_control)
     change = vim.vm.device.VirtualDeviceSpec(operation=vim.vm.device.VirtualDeviceSpec.Operation.edit, device=device)
-    return _task(vm, change, result)
+    return result if dry_run else _task(vm, change, result)
 
 
 def unmount_iso(manager, vm_name, device_key, confirm=False, dry_run=True):
@@ -236,9 +269,17 @@ FLAGS = {'confirm': {'type': 'boolean', 'default': False}, 'dry_run': {'type': '
 TOOLS = [
     ('setBootOrder', 'Set ordered disk, network, CD-ROM or floppy boot devices on a powered-off VM.', {**VM, 'order': {'type': 'array', 'minItems': 1, 'maxItems': 16, 'items': {'type': 'object', 'properties': {'type': {'type': 'string', 'enum': ['disk', 'network', 'cdrom', 'floppy']}, 'device_key': {'type': 'integer'}}, 'required': ['type'], 'additionalProperties': False}}, **FLAGS}, ['vm_name', 'order'], set_boot_order),
     ('rescanStorage', 'Rescan all HBAs then VMFS on a host; operation is not atomic.', {'host_name': {'type': 'string', 'minLength': 1}, **FLAGS}, ['host_name'], rescan_storage),
-    ('addVirtualDisk', 'Create a disk on a powered-off VM home datastore and SCSI controller.', {**VM, 'controller_key': {'type': 'integer'}, 'disk_name': {'type': 'string'}, 'capacity_gb': {'type': 'integer', 'minimum': 1}, 'thin': {'type': 'boolean', 'default': True}, **FLAGS}, ['vm_name', 'controller_key', 'disk_name', 'capacity_gb'], add_virtual_disk),
+    ('addVirtualDisk', 'Create a disk in the VM-relative directory on the selected datastore. Independent nonpersistent changes are discarded on power-off.',
+     {**VM, 'controller_key': {'type': 'integer'}, 'disk_name': {'type': 'string'},
+      'capacity_gb': {'type': 'integer', 'minimum': 1, 'maximum': 65536}, 'thin': {'type': 'boolean'},
+      'datastore': {'type': 'string', 'minLength': 1}, 'disk_mode': {'type': 'string', 'enum': DISK_MODES},
+      'unit_number': {'type': 'integer', 'minimum': 0, 'maximum': 15, 'not': {'const': 7}}, **FLAGS},
+     ['vm_name', 'controller_key', 'disk_name', 'capacity_gb', 'datastore', 'unit_number', 'disk_mode', 'thin'], add_virtual_disk),
     ('expandVirtualDisk', 'Grow a flat VMDK on a powered-off VM without snapshots; guest filesystem is not expanded.', {**VM, **KEY, 'capacity_gb': {'type': 'integer', 'minimum': 1}, **FLAGS}, ['vm_name', 'device_key', 'capacity_gb'], expand_virtual_disk),
     ('removeVirtualDisk', 'Detach a virtual disk from a powered-off VM; never deletes the backing files.', {**VM, **KEY, **FLAGS}, ['vm_name', 'device_key'], remove_virtual_disk),
-    ('mountISO', 'Mount an ISO datastore path on an existing CD drive.', {**VM, **KEY, 'iso_path': {'type': 'string', 'minLength': 1}, **FLAGS}, ['vm_name', 'device_key', 'iso_path'], mount_iso),
+    ('mountISO', 'Attach an ISO to an existing CD drive. connected=true requires a running VM.',
+     {**VM, **KEY, 'iso_path': {'type': 'string', 'minLength': 1}, 'start_connected': {'type': 'boolean'},
+      'connected': {'type': 'boolean'}, 'allow_guest_control': {'type': 'boolean'}, **FLAGS},
+     ['vm_name', 'device_key', 'iso_path', 'start_connected', 'connected', 'allow_guest_control'], mount_iso),
     ('unmountISO', 'Unmount an ISO from an existing CD drive.', {**VM, **KEY, **FLAGS}, ['vm_name', 'device_key'], unmount_iso),
 ]

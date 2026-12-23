@@ -3,11 +3,7 @@ import copy
 from pyVmomi import vim
 from network_tools import _host, _network, _switch, _group, _groups, _nonempty
 from vm_tools import _flags
-
-
-def _vlan(value):
-    if type(value) is not int or not 0 <= value <= 4094:
-        raise ValueError('vlan_id must be an integer from 0 to 4094 (4095 trunk is not supported)')
+from network_tools import PORTS, _validate_ports, _add_switch, MTU, VLAN, _vlan, _mtu
 
 
 def _unused_group(host, net, name):
@@ -38,20 +34,20 @@ def _switch_has_groups(net, switch, switch_name):
         group.spec.vswitchName == switch_name for group in _groups(net))
 
 
-def create_vswitch(manager, host_name, switch_name, mtu=1500, confirm=False, dry_run=True):
+def create_vswitch(manager, host_name, switch_name, mtu=None, confirm=False, dry_run=True, *, num_ports=None):
+    _validate_ports(num_ports)
     _flags(confirm, dry_run)
     _nonempty(switch_name, 'switch_name')
-    if type(mtu) is not int or not 1280 <= mtu <= 9000:
-        raise ValueError('mtu must be an integer between 1280 and 9000')
+    _mtu(mtu)
     net = _network(_host(manager, host_name))
     existing = _switch(net, switch_name)
     if existing:
         if existing.spec.mtu != mtu:
             raise ValueError('Existing switch differs; refusing to alter it')
-        return {'host': host_name, 'switch': switch_name, 'changed': False, 'dry_run': dry_run}
-    result = {'host': host_name, 'switch': switch_name, 'mtu': mtu, 'changed': True, 'dry_run': dry_run}
+        return {'host': host_name, 'switch': switch_name, 'mtu': mtu, 'changed': False, 'dry_run': dry_run}
+    result = {'host': host_name, 'switch': switch_name, 'mtu': mtu, 'num_ports': num_ports, 'changed': True, 'dry_run': dry_run}
     if not dry_run:
-        net.AddVirtualSwitch(vswitchName=switch_name, spec=vim.host.VirtualSwitch.Specification(mtu=mtu))
+        _add_switch(net, switch_name, num_ports, mtu=mtu)
         result['status'] = 'request_completed'
     return result
 
@@ -120,7 +116,7 @@ def delete_vswitch(manager, host_name, switch_name, confirm=False, dry_run=True)
     return result
 
 
-def create_portgroup(manager, host_name, switch_name, portgroup_name, vlan_id=0, confirm=False, dry_run=True):
+def create_portgroup(manager, host_name, switch_name, portgroup_name, vlan_id=None, confirm=False, dry_run=True):
     _flags(confirm, dry_run)
     _nonempty(switch_name, 'switch_name')
     _nonempty(portgroup_name, 'portgroup_name')
@@ -132,7 +128,7 @@ def create_portgroup(manager, host_name, switch_name, portgroup_name, vlan_id=0,
     if group:
         if group.spec.vswitchName != switch_name or group.spec.vlanId != vlan_id:
             raise ValueError('Existing port group differs; refusing to alter it')
-        return {'host': host_name, 'portgroup': portgroup_name, 'changed': False, 'dry_run': dry_run}
+        return {'host': host_name, 'portgroup': portgroup_name, 'vlan_id': vlan_id, 'changed': False, 'dry_run': dry_run}
     result = {'host': host_name, 'switch': switch_name, 'portgroup': portgroup_name,
               'vlan_id': vlan_id, 'changed': True, 'dry_run': dry_run}
     if not dry_run:
@@ -244,18 +240,16 @@ def remove_uplink(manager, host_name, switch_name, nic_name, confirm=False, dry_
 HOST = {'host_name': {'type': 'string', 'minLength': 1}}
 SW = {'switch_name': {'type': 'string', 'minLength': 1}}
 PG = {'portgroup_name': {'type': 'string', 'minLength': 1}}
-VLAN = {'vlan_id': {'type': 'integer', 'minimum': 0, 'maximum': 4094}}
-MTU = {'mtu': {'type': 'integer', 'minimum': 1280, 'maximum': 9000}}
 FLAGS = {'confirm': {'type': 'boolean', 'default': False}, 'dry_run': {'type': 'boolean', 'default': True}}
 SECURITY = {'security': {'type': 'object', 'minProperties': 1, 'additionalProperties': False,
                          'properties': {name: {'type': 'boolean'} for name in _SECURITY_FIELDS}}}
 TOOLS = [
     ('assignUplink', 'Attach an unused physical NIC only to a switch without port groups.', {**HOST, **SW, 'nic_name': {'type': 'string', 'minLength': 1}, **FLAGS}, ['host_name', 'switch_name', 'nic_name'], assign_uplink),
     ('removeUplink', 'Detach a physical NIC only from a switch without port groups.', {**HOST, **SW, 'nic_name': {'type': 'string', 'minLength': 1}, **FLAGS}, ['host_name', 'switch_name', 'nic_name'], remove_uplink),
-    ('createVSwitch', 'Create an uplink-free standard switch; existing switches are not modified.', {**HOST, **SW, **MTU, **FLAGS}, ['host_name', 'switch_name'], create_vswitch),
+    ('createVSwitch', 'Create an uplink-free standard switch; existing switches are not modified.', {**HOST, **SW, **MTU, **PORTS, **FLAGS}, ['host_name', 'switch_name', 'num_ports', 'mtu'], create_vswitch),
     ('updateVSwitch', 'Update MTU or security policy only on a switch without port groups or uplinks.', {**HOST, **SW, **MTU, **SECURITY, **FLAGS}, ['host_name', 'switch_name'], update_vswitch),
     ('deleteVSwitch', 'Delete only a switch without port groups or uplinks.', {**HOST, **SW, **FLAGS}, ['host_name', 'switch_name'], delete_vswitch),
-    ('createPortGroup', 'Create a standard port group, rejecting incompatible existing names.', {**HOST, **SW, **PG, **VLAN, **FLAGS}, ['host_name', 'switch_name', 'portgroup_name'], create_portgroup),
+    ('createPortGroup', 'Create a standard port group, rejecting incompatible existing names.', {**HOST, **SW, **PG, **VLAN, **FLAGS}, ['host_name', 'switch_name', 'portgroup_name', 'vlan_id'], create_portgroup),
     ('updatePortGroup', 'Change VLAN or security only when no VMkernel, console or VM adapter uses the port group.', {**HOST, **PG, **VLAN, **SECURITY, **FLAGS}, ['host_name', 'portgroup_name'], update_portgroup),
     ('deletePortGroup', 'Delete a port group only if no VMkernel, console or VM adapter uses it.', {**HOST, **PG, **FLAGS}, ['host_name', 'portgroup_name'], delete_portgroup),
 ]

@@ -36,6 +36,8 @@ logs/
 *.log
 
 # Config
+policy.json
+.env.*
 config.yaml
 config.json
 

@@ -6,8 +6,9 @@ VMs outside marked folders, or pre-existing networks are adopted for deletion.
 import copy
 import re
 from pyVmomi import vim
-from network_tools import _host, _network, _group, _switch, _vm, create_isolated_network
-from snapshot_tools import _nodes, create_bulk_snapshots
+from network_tools import _host, _network, _group, _switch, _vm, create_isolated_network, PORTS, _validate_ports, SwitchError
+from network_tools import MTU, VLAN, _mtu, _vlan, _check_adapter
+from snapshot_tools import CAPTURE, _nodes, create_bulk_snapshots
 from switch_tools import delete_portgroup, delete_vswitch
 from vm_tools import _flags
 
@@ -48,24 +49,56 @@ def _inventory_vms(manager):
         view.Destroy()
 
 
-def _deploy(manager, lab_id, host_name, sources, confirm, dry_run):
+NIC_POLICIES = ['remove', 'replace_vmxnet3']
+
+
+def _lab_devices(src, policy, portgroup):
+    hardware = src.config.hardware
+    if hardware is None or hardware.device is None:
+        raise ValueError('Source VM device inventory unavailable')
+    changes = []
+    for device in hardware.device:
+        if isinstance(device, vim.vm.device.VirtualPCIPassthrough):
+            raise ValueError('PCI passthrough prevents verification of lab isolation')
+        if isinstance(device, vim.vm.device.VirtualEthernetCard):
+            changes.append(vim.vm.device.VirtualDeviceSpec(operation='remove', device=device))
+    if policy == 'replace_vmxnet3':
+        _check_adapter(src, 'vmxnet3')
+        nic = vim.vm.device.VirtualVmxnet3(key=-1,
+            backing=vim.vm.device.VirtualEthernetCard.NetworkBackingInfo(deviceName=portgroup),
+            connectable=vim.vm.device.VirtualDevice.ConnectInfo(startConnected=True, connected=False, allowGuestControl=False),
+            addressType='generated')
+        changes.append(vim.vm.device.VirtualDeviceSpec(operation='add', device=nic))
+    return changes
+
+
+def _deploy(manager, lab_id, host_name, sources, confirm, dry_run, num_ports, mtu, vlan_id, original_nic_policy):
+    _validate_ports(num_ports)
     _flags(confirm, dry_run)
+    _mtu(mtu)
+    _vlan(vlan_id)
+    if original_nic_policy not in NIC_POLICIES:
+        raise ValueError('original_nic_policy must be remove or replace_vmxnet3')
     folder_name, switch_name, portgroup_name, marker = _names(lab_id)
     if not isinstance(sources, list) or not 1 <= len(sources) <= 20:
         raise ValueError('sources must contain between 1 and 20 source VM names')
     if any(not isinstance(s, str) or not s.strip() or s != s.strip() for s in sources) or len(set(sources)) != len(sources):
         raise ValueError('Source VM names must be unique nonempty trimmed strings')
+    if manager.content.about.apiType != 'VirtualCenter':
+        raise ValueError('Lab cloning requires vCenter')
     if _folder(manager, lab_id, required=False) is not None:
         raise ValueError('Lab folder already exists; refusing to adopt')
     host = _host(manager, host_name)
     net = _network(host)
     if _switch(net, switch_name) is not None or _group(net, portgroup_name) is not None:
         raise ValueError('Lab network name already exists; refusing to adopt')
+    if host.runtime.connectionState != 'connected' or host.runtime.inMaintenanceMode or host.runtime.powerState != 'poweredOn':
+        raise ValueError('Lab host unavailable or in maintenance')
     pool = host.parent.resourcePool
     if pool is None:
         raise ValueError('Host resource pool unavailable')
     all_vms = _inventory_vms(manager)
-    src_objects, names = [], []
+    src_objects, names, specs, versions = [], [], [], []
     for source in sources:
         matches = [vm for vm in all_vms if vm.name == source]
         if len(matches) != 1:
@@ -78,17 +111,28 @@ def _deploy(manager, lab_id, host_name, sources, confirm, dry_run):
             raise ValueError('Destination VM name already exists')
         names.append(dest)
         src_objects.append(src)
+        versions.append(src.config.changeVersion)
+        changes = _lab_devices(src, original_nic_policy, portgroup_name)
+        specs.append(vim.vm.CloneSpec(location=vim.vm.RelocateSpec(pool=pool, host=host), powerOn=False, template=False,
+                                      config=vim.vm.ConfigSpec(annotation=marker, deviceChange=changes)))
     result = {'lab_id': lab_id, 'host': host_name, 'folder': folder_name,
-              'switch': switch_name, 'portgroup': portgroup_name,
-              'vms': [{'source': s.name, 'destination': n} for s, n in zip(src_objects, names)],
+              'switch': switch_name, 'portgroup': portgroup_name, 'num_ports': num_ports,
+              'mtu': mtu, 'vlan_id': vlan_id, 'original_nic_policy': original_nic_policy,
+              'power_on': False, 'new_adapter': 'vmxnet3' if original_nic_policy == 'replace_vmxnet3' else None,
+              'vms': [{'source': s.name, 'destination': n,
+                       'removed_nic_keys': [c.device.key for c in spec.config.deviceChange if c.operation == 'remove']}
+                      for s, n, spec in zip(src_objects, names, specs)],
               'dry_run': dry_run,
-              'warning': 'Clones retain source NICs and receive an extra isolated NIC. Clone support depends on endpoint/version. Tasks are asynchronous and lab creation is not atomic.'}
+              'warning': 'All source NICs removed from clones. Verify clone NICs and host network before power-on. Clone support depends on endpoint/version. Tasks are asynchronous and lab creation is not atomic.'}
     if dry_run:
         return result
     folder = manager.datacenter_obj.vmFolder.CreateFolder(name=folder_name)
     try:
-        create_isolated_network(manager, host_name, switch_name, portgroup_name, dry_run=False)
+        create_isolated_network(manager, host_name, switch_name, portgroup_name, dry_run=False, confirm=True,
+                                num_ports=num_ports, mtu=mtu, vlan_id=vlan_id)
     except Exception as exc:
+        if isinstance(exc, SwitchError):
+            result['error'] = str(exc)
         try:
             task = folder.Destroy_Task()
             result.update(status='partial', phase='network', error_type=type(exc).__name__, cleanup_task_id=task._moId)
@@ -96,15 +140,14 @@ def _deploy(manager, lab_id, host_name, sources, confirm, dry_run):
             result.update(status='partial', phase='network', error_type=type(exc).__name__, cleanup_error_type=type(cleanup).__name__)
         return result
     submitted = []
-    for source, name in zip(src_objects, names):
-        nic = vim.vm.device.VirtualVmxnet3(key=-1,
-            backing=vim.vm.device.VirtualEthernetCard.NetworkBackingInfo(deviceName=portgroup_name),
-            connectable=vim.vm.device.VirtualDevice.ConnectInfo(startConnected=True, connected=False, allowGuestControl=True),
-            addressType='generated')
-        change = vim.vm.device.VirtualDeviceSpec(operation=vim.vm.device.VirtualDeviceSpec.Operation.add, device=nic)
-        spec = vim.vm.CloneSpec(location=vim.vm.RelocateSpec(pool=pool, host=host), powerOn=False, template=False,
-                                config=vim.vm.ConfigSpec(annotation=marker, deviceChange=[change]))
+    for source, name, spec, version in zip(src_objects, names, specs, versions):
         try:
+            if source.config.changeVersion != version:
+                raise ValueError('Source configuration changed during lab creation')
+            check = create_isolated_network(manager, host_name, switch_name, portgroup_name,
+                                            num_ports=num_ports, mtu=mtu, vlan_id=vlan_id)
+            if check['actions']:
+                raise ValueError('Lab network disappeared')
             task = source.CloneVM_Task(folder=folder, name=name, spec=spec)
             submitted.append({'name': name, 'task_id': task._moId})
         except Exception as exc:
@@ -115,11 +158,12 @@ def _deploy(manager, lab_id, host_name, sources, confirm, dry_run):
     return result
 
 
-def deploy_lab(manager, lab_id, host_name, source_vms, confirm=False, dry_run=True):
-    return _deploy(manager, lab_id, host_name, source_vms, confirm, dry_run)
+def deploy_lab(manager, lab_id, host_name, source_vms, confirm=False, dry_run=True, *, num_ports=None, mtu=None, vlan_id=None, original_nic_policy=None):
+    return _deploy(manager, lab_id, host_name, source_vms, confirm, dry_run, num_ports, mtu, vlan_id, original_nic_policy)
 
 
-def clone_lab(manager, lab_id, source_lab_id, host_name, confirm=False, dry_run=True):
+def clone_lab(manager, lab_id, source_lab_id, host_name, confirm=False, dry_run=True, *, num_ports=None, mtu=None, vlan_id=None, original_nic_policy=None):
+    _validate_ports(num_ports)
     _flags(confirm, dry_run)
     _names(source_lab_id)
     if lab_id == source_lab_id:
@@ -127,7 +171,7 @@ def clone_lab(manager, lab_id, source_lab_id, host_name, confirm=False, dry_run=
     _, members = _members(manager, source_lab_id)
     if not members:
         raise ValueError('Source lab has no VMs')
-    return _deploy(manager, lab_id, host_name, [vm.name for vm in members], confirm, dry_run)
+    return _deploy(manager, lab_id, host_name, [vm.name for vm in members], confirm, dry_run, num_ports, mtu, vlan_id, original_nic_policy)
 
 
 def isolate_vm(manager, vm_name, confirm=False, dry_run=True):
@@ -154,13 +198,13 @@ def isolate_vm(manager, vm_name, confirm=False, dry_run=True):
     return result
 
 
-def snapshot_lab(manager, lab_id, snapshot_name, confirm=False, dry_run=True):
+def snapshot_lab(manager, lab_id, snapshot_name, confirm=False, dry_run=True, *, memory, quiesce):
     _flags(confirm, dry_run)
     _, members = _members(manager, lab_id)
     if not members:
         raise ValueError('Lab has no VMs')
     result = create_bulk_snapshots(manager, [vm.name for vm in members], snapshot_name,
-                                   description=f'Lab snapshot {lab_id}', confirm=confirm, dry_run=dry_run)
+                                   description=f'Lab snapshot {lab_id}', memory=memory, quiesce=quiesce, confirm=confirm, dry_run=dry_run)
     result['lab_id'] = lab_id
     return result
 
@@ -275,10 +319,10 @@ FLAGS = {'confirm': {'type': 'boolean', 'default': False}, 'dry_run': {'type': '
 LAB = {'lab_id': {'type': 'string', 'pattern': '^[a-z0-9][a-z0-9-]{0,31}$'}}
 HOST = {'host_name': {'type': 'string', 'minLength': 1}}
 TOOLS = [
-    ('deployLab', 'Create isolated networking and powered-off VM clones with an extra lab NIC; not atomic.', {**LAB, **HOST, 'source_vms': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'uniqueItems': True, 'items': {'type': 'string'}}, **FLAGS}, ['lab_id', 'host_name', 'source_vms'], deploy_lab),
+    ('deployLab', 'Create isolated networking and powered-off VM clones without inherited NICs; not atomic.', {**LAB, **HOST, **PORTS, **MTU, **VLAN, 'original_nic_policy': {'type': 'string', 'enum': NIC_POLICIES}, 'source_vms': {'type': 'array', 'minItems': 1, 'maxItems': 20, 'uniqueItems': True, 'items': {'type': 'string'}}, **FLAGS}, ['lab_id', 'host_name', 'source_vms', 'num_ports', 'mtu', 'vlan_id', 'original_nic_policy'], deploy_lab),
     ('destroyLab', 'Delete marked lab clones and files in stages; exact lab ID, folder ID and network keys from preview required.', {**LAB, **HOST, 'confirm_lab_id': {'type': 'string', 'default': ''}, 'confirm_folder_id': {'type': 'string', 'default': ''}, 'confirm_switch_key': {'type': 'string', 'default': ''}, 'confirm_portgroup_key': {'type': 'string', 'default': ''}, **FLAGS}, ['lab_id', 'host_name'], destroy_lab),
     ('isolateVM', 'Disconnect every VM NIC and disable start-connected in one reconfiguration.', {'vm_name': {'type': 'string', 'minLength': 1}, **FLAGS}, ['vm_name'], isolate_vm),
-    ('cloneLab', 'Clone marked lab VMs into a new lab and isolated network; not atomic.', {**LAB, 'source_lab_id': {'type': 'string'}, **HOST, **FLAGS}, ['lab_id', 'source_lab_id', 'host_name'], clone_lab),
-    ('snapshotLab', 'Create named disk-only snapshots for marked lab VMs; not atomic.', {**LAB, 'snapshot_name': {'type': 'string', 'minLength': 1}, **FLAGS}, ['lab_id', 'snapshot_name'], snapshot_lab),
+    ('cloneLab', 'Clone marked lab VMs into a new lab and isolated network; not atomic.', {**LAB, 'source_lab_id': {'type': 'string'}, **HOST, **PORTS, **MTU, **VLAN, 'original_nic_policy': {'type': 'string', 'enum': NIC_POLICIES}, **FLAGS}, ['lab_id', 'source_lab_id', 'host_name', 'num_ports', 'mtu', 'vlan_id', 'original_nic_policy'], clone_lab),
+    ('snapshotLab', 'Create named snapshots for marked lab VMs; not atomic.', {**LAB, **CAPTURE, 'snapshot_name': {'type': 'string', 'minLength': 1}, **FLAGS}, ['lab_id', 'snapshot_name', 'memory', 'quiesce'], snapshot_lab),
     ('restoreLab', 'Revert every marked lab VM to its uniquely named snapshot; not atomic.', {**LAB, 'snapshot_name': {'type': 'string', 'minLength': 1}, **FLAGS}, ['lab_id', 'snapshot_name'], restore_lab),
 ]

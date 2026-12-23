@@ -78,53 +78,87 @@ def manage_host_service(manager, host_name, service_key, action, confirm=False, 
     return result
 
 
-def enter_maintenance_mode(manager, host_name, confirm=False, dry_run=True):
-    _flags(confirm, dry_run)
+def _ready_host(manager, host_name, capability):
     host = _host(manager, host_name)
-    if host.runtime.inMaintenanceMode:
-        return {'host': host_name, 'dry_run': dry_run, 'changed': False}
-    active = [vm.name for vm in (host.vm or []) if str(vm.runtime.powerState) != 'poweredOff']
-    if active:
-        raise ValueError('Maintenance blocked: host has powered-on or suspended VMs')
-    result = {'host': host_name, 'dry_run': dry_run, 'changed': True,
-              'warning': 'No VMs will be automatically powered off or evacuated.'}
+    if host.runtime.connectionState != 'connected':
+        raise ValueError('Host is not connected')
+    if getattr(host.capability, capability, None) is not True:
+        raise ValueError(f'Host does not advertise {capability}')
+    return host
+
+
+def _timeout(timeout):
+    if type(timeout) is not int or not 0 <= timeout <= 2147483647:
+        raise ValueError('timeout must be an integer from 0 to 2147483647 seconds')
+
+
+def _inactive(host):
+    vms = host.vm
+    if vms is None or any(str(vm.runtime.powerState) != 'poweredOff' for vm in vms):
+        raise ValueError('Operation blocked: powered-on, suspended or unknown VMs')
+
+
+def enter_maintenance_mode(manager, host_name, timeout, evacuate_powered_off_vms, confirm=False, dry_run=True):
+    _flags(confirm, dry_run)
+    _timeout(timeout)
+    if type(evacuate_powered_off_vms) is not bool:
+        raise ValueError('evacuate_powered_off_vms must be boolean')
+    host = _ready_host(manager, host_name, 'maintenanceModeSupported')
+    about = manager.content.about
+    version = re.match(r'^(\d+)\.(\d+)', about.apiVersion or '')
+    if not version or tuple(map(int, version.groups())) < (2, 5):
+        raise ValueError('evacuate_powered_off_vms requires vSphere API 2.5 or later')
+    if evacuate_powered_off_vms and (about.apiType != 'VirtualCenter' or
+                                     not isinstance(host.parent, vim.ClusterComputeResource)):
+        raise ValueError('Powered-off VM evacuation requires a vCenter cluster')
+    result = {'host': host_name, 'dry_run': dry_run, 'changed': not host.runtime.inMaintenanceMode,
+              'timeout': timeout, 'evacuate_powered_off_vms': evacuate_powered_off_vms,
+              'warning': 'No VM shutdown. Requested evacuation depends on cluster resources and policies.'}
+    if not result['changed']:
+        return result
+    _inactive(host)
     if dry_run:
         return result
-    task = host.EnterMaintenanceMode_Task(timeout=0, evacuatePoweredOffVms=False)
+    task = host.EnterMaintenanceMode_Task(timeout=timeout, evacuatePoweredOffVms=evacuate_powered_off_vms)
     result.update(status='submitted', task_id=task._moId)
     return result
 
 
-def exit_maintenance_mode(manager, host_name, confirm=False, dry_run=True):
+def exit_maintenance_mode(manager, host_name, timeout, confirm=False, dry_run=True):
     _flags(confirm, dry_run)
-    host = _host(manager, host_name)
-    changed = bool(host.runtime.inMaintenanceMode)
-    result = {'host': host_name, 'dry_run': dry_run, 'changed': changed}
-    if dry_run or not changed:
+    _timeout(timeout)
+    host = _ready_host(manager, host_name, 'maintenanceModeSupported')
+    result = {'host': host_name, 'dry_run': dry_run, 'changed': bool(host.runtime.inMaintenanceMode),
+              'timeout': timeout}
+    if dry_run or not result['changed']:
         return result
-    task = host.ExitMaintenanceMode_Task(timeout=0)
+    task = host.ExitMaintenanceMode_Task(timeout=timeout)
     result.update(status='submitted', task_id=task._moId,
                   warning='Inspect host task status before retrying.')
     return result
 
 
-def reboot_host(manager, host_name, confirm=False, dry_run=True):
+def reboot_host(manager, host_name, force, confirm=False, dry_run=True, confirm_host=None):
     _flags(confirm, dry_run)
-    host = _host(manager, host_name)
-    if not host.runtime.inMaintenanceMode:
+    if type(force) is not bool:
+        raise ValueError('force must be boolean')
+    if (confirm_host is not None or not dry_run) and confirm_host != host_name:
+        raise ValueError('Reboot requires confirm_host matching host_name exactly')
+    host = _ready_host(manager, host_name, 'rebootSupported')
+    if host.runtime.inMaintenanceMode is not True:
         raise ValueError('Host must already be in maintenance mode before reboot')
-    active = [vm.name for vm in (host.vm or []) if str(vm.runtime.powerState) != 'poweredOff']
-    if active:
-        raise ValueError('Reboot blocked: host has powered-on or suspended VMs')
-    result = {'host': host_name, 'dry_run': dry_run,
-              'warning': 'Reboot disconnects the host; force is always false.'}
+    _inactive(host)
+    result = {'host': host_name, 'dry_run': dry_run, 'force': force, 'required_confirm_host': host_name,
+              'warning': 'Reboot disconnects the host. Force may bypass server-side safety checks.'}
     if dry_run:
         return result
-    task = host.RebootHost_Task(force=False)
+    task = host.RebootHost_Task(force=force)
     result.update(status='submitted', task_id=task._moId)
     return result
 
 
+TIMEOUT = {'timeout': {'type': 'integer', 'minimum': 0, 'maximum': 2147483647,
+                       'description': 'Timeout in seconds; 0 means no timeout.'}}
 HOST = {'host_name': {'type': 'string', 'minLength': 1}}
 FLAGS = {'confirm': {'type': 'boolean', 'default': False}, 'dry_run': {'type': 'boolean', 'default': True}}
 TOOLS = [
@@ -133,8 +167,12 @@ TOOLS = [
      {**HOST, 'service_key': {'type': 'string', 'minLength': 1},
       'action': {'type': 'string', 'enum': ['start', 'stop', 'restart']}, **FLAGS},
      ['host_name', 'service_key', 'action'], manage_host_service),
-    ('enterMaintenanceMode', 'Enter maintenance only if all host VMs are powered off; never evacuates VMs.',
-     {**HOST, **FLAGS}, ['host_name'], enter_maintenance_mode),
-    ('exitMaintenanceMode', 'Exit host maintenance mode.', {**HOST, **FLAGS}, ['host_name'], exit_maintenance_mode),
-    ('rebootHost', 'Reboot only a host already in maintenance mode, never forcing.', {**HOST, **FLAGS}, ['host_name'], reboot_host),
+    ('enterMaintenanceMode', 'Require all VMs off; evacuation requires a vCenter cluster.',
+     {**HOST, **TIMEOUT, 'evacuate_powered_off_vms': {'type': 'boolean'}, **FLAGS},
+     ['host_name', 'timeout', 'evacuate_powered_off_vms'], enter_maintenance_mode),
+    ('exitMaintenanceMode', 'Exit host maintenance mode.', {**HOST, **TIMEOUT, **FLAGS},
+     ['host_name', 'timeout'], exit_maintenance_mode),
+    ('rebootHost', 'Requires maintenance and all VMs off even with force. Repeat host_name as confirm_host to execute.',
+     {**HOST, 'force': {'type': 'boolean'}, 'confirm_host': {'type': 'string', 'minLength': 1}, **FLAGS},
+     ['host_name', 'force'], reboot_host),
 ]

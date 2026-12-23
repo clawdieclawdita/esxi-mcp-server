@@ -1,13 +1,6 @@
 """Guarded VM reconfiguration tools; no connectivity is established here."""
 from pyVmomi import vim
-from network_tools import _nonempty, _vm
-
-
-def _flags(confirm, dry_run):
-    if type(confirm) is not bool or type(dry_run) is not bool:
-        raise ValueError('confirm and dry_run must be booleans')
-    if not dry_run and not confirm:
-        raise ValueError('confirm=true required when dry_run=false')
+from network_tools import _nonempty, _vm, _flags
 
 
 def _positive(value, name):

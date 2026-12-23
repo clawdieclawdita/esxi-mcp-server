@@ -1,0 +1,4 @@
+{
+  "roles": {"inventory": ["listNetworks", "listVMs"]},
+  "agents": {"local-reader": {"role": "inventory", "key_sha256": "REPLACE_WITH_SHA256_HEX"}}
+}

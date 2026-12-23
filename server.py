@@ -3,12 +3,13 @@ import json
 import logging
 import ssl
 import argparse
+import asyncio
 from dataclasses import dataclass
 from typing import Optional, Dict, Any
 
 # MCP protocol related imports
 from mcp.server.lowlevel import Server  # MCP server base class
-from mcp.server.sse import SseServerTransport  # SSE transport support
+import guardian
 from mcp import types  # MCP type definitions
 
 # pyVmomi VMware API imports
@@ -40,7 +41,6 @@ class Config:
     datastore: Optional[str] = None    # Datastore name (optional)
     network: Optional[str] = None      # Virtual network name (optional)
     insecure: bool = False             # Whether to skip SSL certificate verification (default: False)
-    api_key: Optional[str] = None      # API access key for authentication
     log_file: Optional[str] = None     # Log file path (if not specified, output to console)
     log_level: str = "INFO"            # Log level
 
@@ -54,7 +54,6 @@ class VMwareManager:
         self.resource_pool = None
         self.datastore_obj = None
         self.network_obj = None
-        self.authenticated = False   # Authentication flag for API key verification
         self._connect_vcenter()
 
     def _connect_vcenter(self):
@@ -211,29 +210,60 @@ class VMwareManager:
             stats["network_receive_KBps"] = None
         return stats
 
-    def clone_vm(self, template_name: str, new_name: str) -> str:
-        """Clone a new virtual machine from an existing template or VM."""
-        template_vm = self.find_vm(template_name)
-        if not template_vm:
-            raise Exception(f"Template virtual machine {template_name} not found")
-        vm_folder = template_vm.parent  # Place the new VM in the same folder as the template
-        if not isinstance(vm_folder, vim.Folder):
-            vm_folder = self.datacenter_obj.vmFolder
-        # Use the resource pool of the host/cluster where the template is located
-        resource_pool = template_vm.resourcePool or self.resource_pool
-        relocate_spec = vim.vm.RelocateSpec(pool=resource_pool, datastore=self.datastore_obj)
-        clone_spec = vim.vm.CloneSpec(powerOn=False, template=False, location=relocate_spec)
-        try:
-            task = template_vm.Clone(folder=vm_folder, name=new_name, spec=clone_spec)
-            while task.info.state not in [vim.TaskInfo.State.success, vim.TaskInfo.State.error]:
-                continue
-            if task.info.state == vim.TaskInfo.State.error:
-                raise task.info.error
-        except Exception as e:
-            logging.error(f"Failed to clone virtual machine: {e}")
-            raise
-        logging.info(f"Cloned virtual machine {template_name} to new VM: {new_name}")
-        return f"VM '{new_name}' cloned from '{template_name}'."
+    def clone_vm(self, template_name, new_name, host_name, datastore, resource_pool,
+                 folder, power_on, confirm=False, dry_run=True):
+        snapshot_tools.validate_flags(power_on=power_on, confirm=confirm, dry_run=dry_run)
+        placement = dict(template_name=template_name, new_name=new_name, host_name=host_name,
+                         datastore=datastore, resource_pool=resource_pool, folder=folder)
+        for key, value in placement.items():
+            network_tools._nonempty(value, key)
+        if any(c in new_name for c in '/\\\x00'):
+            raise ValueError('Invalid clone name')
+        if self.content.about.apiType != 'VirtualCenter':
+            raise ValueError('CloneVM_Task requires vCenter; standalone ESXi is unsupported')
+
+        def inventory(root, kind):
+            view = self.content.viewManager.CreateContainerView(root, [kind], True)
+            try:
+                return list(view.view)
+            finally:
+                view.Destroy()
+
+        def unique(objects, name, field):
+            matches = [obj for obj in objects if obj.name == name]
+            if len(matches) != 1:
+                raise ValueError(f'{field} not found or ambiguous in selected inventory')
+            return matches[0]
+
+        dc = self.datacenter_obj
+        vms = inventory(dc, vim.VirtualMachine)
+        source = unique(vms, template_name, 'template_name')
+        if any(vm.name == new_name for vm in vms):
+            raise ValueError('new_name already exists in datacenter')
+        host = unique(inventory(dc, vim.HostSystem), host_name, 'host_name')
+        if (host.runtime.connectionState != 'connected' or host.runtime.inMaintenanceMode
+                or host.runtime.powerState != 'poweredOn'):
+            raise ValueError('Target host is not connected, powered on and outside maintenance')
+        ds = inventory_tools._datastore(self, datastore)
+        if ds not in host.datastore or not ds.summary.accessible or ds.summary.maintenanceMode not in (None, 'normal'):
+            raise ValueError('Datastore unavailable on selected host')
+        storage = source.summary.storage
+        if not storage or storage.committed is None or ds.summary.freeSpace < storage.committed:
+            raise ValueError('Cannot verify sufficient datastore space for committed source bytes')
+        pool = unique([p for p in inventory(dc, vim.ResourcePool) if p.owner == host.parent],
+                      resource_pool, 'resource_pool')
+        target = unique([dc.vmFolder, *inventory(dc.vmFolder, vim.Folder)], folder, 'folder')
+        if power_on and any(net not in host.network for net in source.network):
+            raise ValueError('Source VM network unavailable on target host')
+        location = vim.vm.RelocateSpec(host=host, pool=pool, datastore=ds)
+        spec = vim.vm.CloneSpec(powerOn=power_on, template=False, location=location)
+        result = dict(placement, power_on=power_on, dry_run=dry_run,
+                      source_committed_bytes=storage.committed,
+                      warning='Clone inherits source network settings. Check guest identity before power-on.')
+        if not dry_run:
+            task = source.CloneVM_Task(folder=target, name=new_name, spec=spec)
+            result.update(status='submitted', task_id=task._moId)
+        return result
 
     def delete_vm(self, name: str) -> str:
         """Delete the specified virtual machine."""
@@ -286,27 +316,16 @@ class VMwareManager:
 
 # Initialize MCP Server object
 mcp_server = Server(name="VMware-MCP-Server", version="0.0.1")
-# Define supported tools (executable operations) and resources (data interfaces)
-# The implementation of tools and resources will call methods in VMwareManager
-# Note: For each operation, perform API key authentication check, and only execute sensitive operations if the authenticated flag is True
-# If not authenticated, an exception is raised
+def tool_authenticate() -> str:
+    """Compatibility probe only. Credentials belong to the transport."""
+    _check_auth()
+    return 'Authentication successful.'
 
-# Tool 1: Authentication (via API Key)
-def tool_authenticate(key: str) -> str:
-    """Validate the API key and enable subsequent operations upon success."""
-    if config.api_key and key == config.api_key:
-        manager.authenticated = True
-        logging.info("API key verification successful, client is authorized")
-        return "Authentication successful."
-    else:
-        logging.warning("API key verification failed")
-        raise Exception("Authentication failed: invalid API key.")
 
 # Tool 3: Clone virtual machine
-def tool_clone_vm(template_name: str, new_name: str) -> str:
-    """Clone a virtual machine from a template."""
+def tool_clone_vm(**arguments):
     _check_auth()
-    return manager.clone_vm(template_name, new_name)
+    return manager.clone_vm(**arguments)
 
 # Tool 4: Delete virtual machine
 def tool_delete_vm(name: str) -> str:
@@ -347,10 +366,8 @@ def resource_vm_performance(vm_name: str) -> dict:
 
 # Internal helper: Check API access permissions
 def _check_auth():
-    if config.api_key:
-        # If an API key is configured, require that manager.authenticated is True
-        if not manager.authenticated:
-            raise Exception("Unauthorized: API key required.")
+    if guardian.current.get() is None:
+        raise PermissionError('Unauthorized')
 
 
 # ==========================================================
@@ -368,25 +385,10 @@ def _schema(properties=None, required=None):
 
 def _snapshot_vm(vm_name):
     _check_auth()
-    if not isinstance(vm_name, str) or not vm_name.strip():
-        raise ValueError('A VM name is required')
-    content = manager.content
-    view = content.viewManager.CreateContainerView(content.rootFolder, [vim.VirtualMachine], True)
-    try:
-        matches = [vm for vm in view.view if vm.name == vm_name]
-    finally:
-        view.Destroy()
-    if len(matches) != 1:
-        raise ValueError('VM not found or name ambiguous')
-    return matches[0]
+    return network_tools._vm(manager, vm_name)
 
 
-def _snapshot_nodes(info):
-    pending = [(node, None) for node in (info.rootSnapshotList if info else [])]
-    while pending:
-        node, parent = pending.pop()
-        yield node, parent
-        pending.extend((child, node.snapshot._moId) for child in node.childSnapshotList)
+_snapshot_nodes = snapshot_tools._nodes
 
 
 def tool_list_snapshots(vm_name):
@@ -411,45 +413,61 @@ def _snapshot_result(task):
         time.sleep(0.5)
 
 
-def tool_create_snapshot(vm_name, name, description=''):
+def tool_create_snapshot(vm_name, name, memory, quiesce, description='', confirm=False, dry_run=True):
+    snapshot_tools.validate_flags(memory=memory, quiesce=quiesce, confirm=confirm, dry_run=dry_run)
     vm = _snapshot_vm(vm_name)
-    if not isinstance(name, str) or not name.strip() or not isinstance(description, str):
-        raise ValueError('Invalid snapshot name or description')
-    if any(n.name == name for n, _ in _snapshot_nodes(vm.snapshot)):
-        raise ValueError('Snapshot name already exists')
-    task = vm.CreateSnapshot_Task(name=name, description=description, memory=False, quiesce=False)
-    return _snapshot_result(task)
+    snapshot_tools.validate_create(vm, name, description, memory, quiesce)
+    options = dict(name=name, description=description, memory=memory, quiesce=quiesce)
+    result = dict(vm=vm_name, dry_run=dry_run, **options)
+    if not dry_run:
+        result.update(_snapshot_result(vm.CreateSnapshot_Task(**options)))
+    return result
 
 
-def tool_delete_snapshot(vm_name, snapshot_id, confirm):
+def tool_delete_snapshot(vm_name, snapshot_id, remove_children, consolidate, confirm=False, dry_run=True):
+    snapshot_tools.validate_flags(remove_children=remove_children, consolidate=consolidate,
+                                  confirm=confirm, dry_run=dry_run)
+    network_tools._nonempty(snapshot_id, 'snapshot_id')
     vm = _snapshot_vm(vm_name)
-    if confirm is not True or not isinstance(snapshot_id, str) or not snapshot_id:
-        raise ValueError('Exact snapshot ID and confirm=true required')
-    matches = [n.snapshot for n, _ in _snapshot_nodes(vm.snapshot) if n.snapshot._moId == snapshot_id]
+    snapshot_tools.require_api(manager, (5, 0))
+    if not vm.capability.snapshotOperationsSupported:
+        raise ValueError('Snapshot removal unsupported on selected VM')
+    nodes = list(_snapshot_nodes(vm.snapshot))
+    matches = [n.snapshot for n, _ in nodes if n.snapshot._moId == snapshot_id]
     if len(matches) != 1:
         raise ValueError('Snapshot ID not found or ambiguous on this VM')
-    return _snapshot_result(matches[0].RemoveSnapshot_Task(removeChildren=False, consolidate=True))
+    affected = {snapshot_id}
+    if remove_children:
+        for node, parent in nodes:
+            if parent in affected:
+                affected.add(node.snapshot._moId)
+    result = dict(vm=vm_name, dry_run=dry_run, snapshot_id=snapshot_id,
+                  remove_children=remove_children, consolidate=consolidate,
+                  affected_snapshot_ids=sorted(affected))
+    if not dry_run:
+        task = matches[0].RemoveSnapshot_Task(removeChildren=remove_children, consolidate=consolidate)
+        result.update(_snapshot_result(task))
+    return result
 
 
+_CLONE_NAMES = ('template_name', 'new_name', 'host_name', 'datastore', 'resource_pool', 'folder')
 _VM_NAME = {'vm_name': {'type': 'string', 'minLength': 1}}
 _TOOL_DEFINITIONS = [
     types.Tool(name='listNetworks', description='List networks visible in the configured datacenter.', inputSchema=_schema()),
     types.Tool(name='listSnapshots', description='List snapshot IDs and hierarchy for one VM.',
                inputSchema=_schema(_VM_NAME, ['vm_name'])),
-    types.Tool(name='createSnapshot', description='Create a disk snapshot without memory or guest quiescing. Check pending tasks in ESXi before retrying.',
+    types.Tool(name='createSnapshot', description='Preview or confirm snapshot creation. memory and quiesce are mutually exclusive.',
                inputSchema=_schema({**_VM_NAME, 'name': {'type': 'string', 'minLength': 1},
-                                    'description': {'type': 'string'}}, ['vm_name', 'name'])),
-    types.Tool(name='deleteSnapshot', description='Delete one snapshot by ID from listSnapshots, keeping children. Requires confirm=true. Check pending tasks in ESXi before retrying.',
+                                    'description': {'type': 'string'}, **snapshot_tools.CAPTURE,
+                                    **snapshot_tools.FLAGS}, ['vm_name', 'name', 'memory', 'quiesce'])),
+    types.Tool(name='deleteSnapshot', description='Preview or confirm snapshot removal by ID, optionally including descendants.',
                inputSchema=_schema({**_VM_NAME, 'snapshot_id': {'type': 'string', 'minLength': 1},
-                                    'confirm': {'type': 'boolean', 'const': True}},
-                                   ['vm_name', 'snapshot_id', 'confirm'])),
+                                    'remove_children': {'type': 'boolean'}, 'consolidate': {'type': 'boolean'},
+                                    **snapshot_tools.FLAGS}, ['vm_name', 'snapshot_id', 'remove_children', 'consolidate'])),
     types.Tool(
         name="authenticate",
-        description="Authenticate using the configured MCP API key",
-        inputSchema=_schema(
-            {"key": {"type": "string"}},
-            ["key"]
-        ),
+        description="Verify current transport authentication; never submit credentials",
+        inputSchema=_schema(),
     ),
     types.Tool(
         name="listVMs",
@@ -474,14 +492,10 @@ _TOOL_DEFINITIONS = [
     ),
     types.Tool(
         name="cloneVM",
-        description="Clone an existing virtual machine",
-        inputSchema=_schema(
-            {
-                "template_name": {"type": "string"},
-                "new_name": {"type": "string"},
-            },
-            ["template_name", "new_name"]
-        ),
+        description="Preview or confirm cloning in vCenter. Inherits source network settings.",
+        inputSchema=_schema({**{key: {'type': 'string', 'minLength': 1} for key in _CLONE_NAMES},
+                             'power_on': {'type': 'boolean'}, **snapshot_tools.FLAGS},
+                            [*_CLONE_NAMES, 'power_on']),
     ),
     types.Tool(
         name="deleteVM",
@@ -515,10 +529,30 @@ async def mcp_list_tools():
     return _TOOL_DEFINITIONS
 
 
+_EXPLICIT_OPERATIONS = {
+    'createSnapshot', 'deleteSnapshot', 'cloneVM', 'createBulkSnapshots', 'revertSnapshot',
+    'createVSwitch', 'createPortGroup', 'createIsolatedNetwork', 'addNetworkAdapter',
+    'deployLab', 'cloneLab', 'snapshotLab', 'addVirtualDisk', 'mountISO',
+    'enterMaintenanceMode', 'exitMaintenanceMode', 'rebootHost',
+}
+
+
 async def mcp_call_tool(name: str, arguments: dict):
     """Dispatch MCP tool calls to VMwareManager."""
 
+    _check_auth()
+    if name not in guardian.current.get().tools:
+        raise PermissionError('Unauthorized')
     arguments = arguments or {}
+
+    if name in _EXPLICIT_OPERATIONS:
+        _check_auth()
+        schema = next(t.input_schema for t in _TOOL_DEFINITIONS if t.name == name)
+        missing = set(schema['required']) - arguments.keys()
+        if missing:
+            raise ValueError('Missing required parameters: ' + ', '.join(sorted(missing)))
+        if arguments.keys() - schema['properties'].keys():
+            raise ValueError('Unexpected tool parameters')
 
     handlers = {
         "authenticate": tool_authenticate,
@@ -555,7 +589,7 @@ async def mcp_call_tool(name: str, arguments: dict):
     logging.info("Executing MCP tool: %s", name)
 
     try:
-        if name in ('listSnapshots', 'createSnapshot', 'deleteSnapshot'):
+        if name in ('listSnapshots', 'createSnapshot', 'deleteSnapshot', 'cloneVM'):
             import asyncio
             result = await asyncio.to_thread(handler, **arguments)
         else:
@@ -594,23 +628,32 @@ logging.info(
 # ==========================================================
 
 async def _registered_list_tools(ctx, params):
-    return types.ListToolsResult(
-        tools=await mcp_list_tools()
-    )
+    _check_auth()
+    guardian.audit('list')
+    allowed = guardian.current.get().tools
+    return types.ListToolsResult(tools=[t for t in _TOOL_DEFINITIONS if t.name in allowed])
 
 
 async def _registered_call_tool(ctx, params):
+    name = params.name
+    agent = guardian.current.get()
+    if not agent or name not in agent.tools:
+        guardian.audit('denied', name if name in CATALOG else None)
+        return types.CallToolResult(is_error=True, content=[types.TextContent(type='text', text='Unauthorized')])
+    guardian.audit('start', name)
     try:
-        result = await mcp_call_tool(params.name, params.arguments or {})
-    except (network_tools.HostLookupError, provision_tools.InputError) as exc:
-        return types.CallToolResult(
-            is_error=True, content=[types.TextContent(type='text', text=str(exc))]
-        )
+        result = await mcp_call_tool(name, params.arguments or {})
+    except Exception as exc:
+        guardian.audit('error', name)
+        message = 'Operation failed; verify parameters and permissions'
+        if isinstance(exc, ValueError) and str(exc).startswith('Missing required parameters: '):
+            message = str(exc)
+        return types.CallToolResult(is_error=True, content=[types.TextContent(type='text', text=message)])
+    guardian.audit('completed', name)
+    return types.CallToolResult(content=result)
 
-    return types.CallToolResult(
-        content=result
-    )
 
+CATALOG = frozenset(t.name for t in _TOOL_DEFINITIONS)
 
 mcp_server.add_request_handler(
     "tools/list",
@@ -626,143 +669,80 @@ mcp_server.add_request_handler(
 
 logging.info("MCP tools/list and tools/call handlers registered")
 
-# The SDK routes POSTs by session UUID and removes only the disconnected stream.
-sse_transport = SseServerTransport("/sse/messages")
+def main():
+    global manager
+    parser = argparse.ArgumentParser(description="MCP VMware ESXi Management Server")
+    parser.add_argument("--config", "-c", help="Configuration file path (JSON or YAML)", default=None)
+    parser.add_argument('--transport', required=True, choices=['stdio', 'http'])
+    parser.add_argument('--policy', required=True)
+    parser.add_argument('--host')
+    parser.add_argument('--port', type=int)
+    args = parser.parse_args()
+    if args.transport == 'http' and (not args.host or not args.port):
+        parser.error('HTTP requires --host and --port')
+    with open(args.policy) as f:
+        policy = guardian.Policy(json.load(f), CATALOG)
+    agent = policy.key(os.getenv('GUARDIAN_KEY', ''))
+    if args.transport == 'stdio' and not agent:
+        parser.error('STDIO requires GUARDIAN_KEY matching policy')
 
-# SSE initialization request handler (HTTP GET /sse)
-async def sse_endpoint(scope, receive, send):
-    """Handle SSE connection initialization requests. Establish an MCP SSE session."""
-    # Verify API key: Retrieve from request headers 'Authorization' or 'X-API-Key'
-    headers_dict = {k.lower().decode(): v.decode() for (k, v) in scope.get("headers", [])}
-    provided_key = None
-    if b"authorization" in scope["headers"]:
-        provided_key = headers_dict.get("authorization")
-    elif b"x-api-key" in scope["headers"]:
-        provided_key = headers_dict.get("x-api-key")
-    if config.api_key and provided_key != f"Bearer {config.api_key}" and provided_key != config.api_key:
-        # If the correct API key is not provided, return 401
-        res_status = b"401 UNAUTHORIZED"
-        await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"text/plain")]})
-        await send({"type": "http.response.body", "body": b"Unauthorized"})
-        logging.warning("No valid API key provided, rejecting SSE connection")
-        return
-
-    try:
-        async with sse_transport.connect_sse(scope, receive, send) as (read_stream, write_stream):
-            init_opts = mcp_server.create_initialization_options()
-            # Run MCP Server, passing the read/write streams to the Server
-            await mcp_server.run(read_stream, write_stream, init_opts)
-    except Exception as e:
-        logging.error(f"SSE session encountered an error: {e}")
-
-
-# JSON-RPC message handler (HTTP POST /sse/messages)
-async def messages_endpoint(scope, receive, send):
-    await sse_transport.handle_post_message(
-        scope,
-        receive,
-        send
-    )
-
-
-# Simple ASGI application routing: dispatch requests to the appropriate handler based on the path and method
-async def app(scope, receive, send):
-    if scope["type"] == "http":
-        path = scope.get("path", "")
-        method = scope.get("method", "").upper()
-        if path == "/sse" and method == "GET":
-            # SSE initialization request
-            await sse_endpoint(scope, receive, send)
-        elif path == "/sse/messages" and method in ("POST", "OPTIONS"):
-            # JSON-RPC message request; handle CORS preflight OPTIONS request
-            if method == "OPTIONS":
-                # Return allowed methods
-                headers = [
-                    (b"access-control-allow-methods", b"POST, OPTIONS"),
-                    (b"access-control-allow-headers", b"Content-Type, Authorization, X-API-Key"),
-                    (b"access-control-allow-origin", b"*")
-                ]
-                await send({"type": "http.response.start", "status": 204, "headers": headers})
-                await send({"type": "http.response.body", "body": b""})
+    # Attempt to load configuration from a file or environment variables
+    config_data = {}
+    config_path = args.config or os.environ.get("MCP_CONFIG_FILE")
+    if config_path:
+        # Parse JSON or YAML based on the file extension
+        if config_path.endswith((".yml", ".yaml")):
+            import yaml
+            with open(config_path, 'r') as f:
+                config_data = yaml.safe_load(f)
+        elif config_path.endswith(".json"):
+            with open(config_path, 'r') as f:
+                config_data = json.load(f)
+        else:
+            raise ValueError("Unsupported configuration file format. Please use JSON or YAML")
+    # Override configuration from environment variables (higher priority than file)
+    env_map = {
+        "VCENTER_HOST": "vcenter_host",
+        "VCENTER_USER": "vcenter_user",
+        "VCENTER_PASSWORD": "vcenter_password",
+        "VCENTER_DATACENTER": "datacenter",
+        "VCENTER_CLUSTER": "cluster",
+        "VCENTER_DATASTORE": "datastore",
+        "VCENTER_NETWORK": "network",
+        "VCENTER_INSECURE": "insecure"
+    }
+    for env_key, cfg_key in env_map.items():
+        if env_key in os.environ:
+            val = os.environ[env_key]
+            # Boolean type conversion
+            if cfg_key == "insecure":
+                config_data[cfg_key] = val.lower() in ("1", "true", "yes")
             else:
-                await messages_endpoint(scope, receive, send)
-        else:
-            # Route not found
-            await send({"type": "http.response.start", "status": 404,
-                        "headers": [(b"content-type", b"text/plain")]})
-            await send({"type": "http.response.body", "body": b"Not Found"})
+                config_data[cfg_key] = val
+
+    # Construct Config object from config_data
+    required_keys = ["vcenter_host", "vcenter_user", "vcenter_password"]
+    for k in required_keys:
+        if k not in config_data or not config_data[k]:
+            raise Exception(f"Missing required configuration item: {k}")
+    config = Config(**config_data)
+    if type(config.insecure) is not bool:
+        raise ValueError("insecure must be a boolean")
+
+    # Only structured events go to stderr, never SDK payloads or tracebacks.
+    logging.disable(logging.CRITICAL)
+    manager = VMwareManager(config)
+    if args.transport == 'stdio':
+        asyncio.run(guardian.stdio(mcp_server, agent))
     else:
-        # Non-HTTP event, do not process
-        return
+        import uvicorn
+        uvicorn.run(guardian.Gateway(mcp_server, policy), host=args.host, port=args.port,
+                    access_log=False, ws='none', lifespan='on')
 
-# Parse command-line arguments and environment variables, and load configuration
-parser = argparse.ArgumentParser(description="MCP VMware ESXi Management Server")
-parser.add_argument("--config", "-c", help="Configuration file path (JSON or YAML)", default=None)
-args = parser.parse_args()
 
-# Attempt to load configuration from a file or environment variables
-config_data = {}
-config_path = args.config or os.environ.get("MCP_CONFIG_FILE")
-if config_path:
-    # Parse JSON or YAML based on the file extension
-    if config_path.endswith((".yml", ".yaml")):
-        import yaml
-        with open(config_path, 'r') as f:
-            config_data = yaml.safe_load(f)
-    elif config_path.endswith(".json"):
-        with open(config_path, 'r') as f:
-            config_data = json.load(f)
-    else:
-        raise ValueError("Unsupported configuration file format. Please use JSON or YAML")
-# Override configuration from environment variables (higher priority than file)
-env_map = {
-    "VCENTER_HOST": "vcenter_host",
-    "VCENTER_USER": "vcenter_user",
-    "VCENTER_PASSWORD": "vcenter_password",
-    "VCENTER_DATACENTER": "datacenter",
-    "VCENTER_CLUSTER": "cluster",
-    "VCENTER_DATASTORE": "datastore",
-    "VCENTER_NETWORK": "network",
-    "VCENTER_INSECURE": "insecure",
-    "MCP_API_KEY": "api_key",
-    "MCP_LOG_FILE": "log_file",
-    "MCP_LOG_LEVEL": "log_level"
-}
-for env_key, cfg_key in env_map.items():
-    if env_key in os.environ:
-        val = os.environ[env_key]
-        # Boolean type conversion
-        if cfg_key == "insecure":
-            config_data[cfg_key] = val.lower() in ("1", "true", "yes")
-        else:
-            config_data[cfg_key] = val
-
-# Construct Config object from config_data
-required_keys = ["vcenter_host", "vcenter_user", "vcenter_password"]
-for k in required_keys:
-    if k not in config_data or not config_data[k]:
-        raise Exception(f"Missing required configuration item: {k}")
-config = Config(**config_data)
-
-# Initialize logging
-log_level = getattr(logging, config.log_level.upper(), logging.INFO)
-logging.basicConfig(level=log_level,
-                    format="%(asctime)s [%(levelname)s] %(message)s",
-                    filename=config.log_file if config.log_file else None)
-if not config.log_file:
-    # If no log file is specified, output logs to the console
-    logging.getLogger().addHandler(logging.StreamHandler())
-
-logging.info("Starting VMware ESXi Management MCP Server...")
-# Create VMware Manager instance and connect
-manager = VMwareManager(config)
-
-# If an API key is configured, prompt that authentication is required before invoking sensitive operations
-if config.api_key:
-    logging.info("API key authentication is enabled. Clients must call the authenticate tool to verify the key before invoking sensitive operations")
-
-# Start ASGI server to listen for MCP SSE connections
-if __name__ == "__main__":
-    # Start ASGI application using the built-in uvicorn server (listening on 0.0.0.0:8080)
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8080)
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        guardian.audit('startup_failed')
+        raise SystemExit(1) from None

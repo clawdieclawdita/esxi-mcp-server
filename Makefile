@@ -2,9 +2,9 @@
 # Provides convenient commands for Docker operations
 
 # Variables
-DOCKER_IMAGE = esxi-mcp-server
+DOCKER_IMAGE = guardian
 DOCKER_TAG = latest
-CONTAINER_NAME = esxi-mcp-server
+CONTAINER_NAME = guardian
 COMPOSE_FILE = docker-compose.yml
 
 # Default target
@@ -47,7 +47,7 @@ logs: ## Show container logs
 
 .PHONY: shell
 shell: ## Open bash shell in running container
-	docker exec -it $(CONTAINER_NAME) bash
+	docker compose -f $(COMPOSE_FILE) exec guardian sh
 
 .PHONY: status
 status: ## Show container status
@@ -70,39 +70,9 @@ update: ## Update container (rebuild and restart)
 	make build
 	make run
 
-# Setup commands
-.PHONY: setup
-setup: ## Initial setup - create directories and sample config
-	mkdir -p logs config
-	mkdir -p config
-	cp config.yaml.sample config/config.yaml || true
-	@echo "Setup complete! Please edit config/config.yaml with your vCenter details."
-
-.PHONY: env-example
-env-example: ## Create .env.example file
-	@echo "# VMware vCenter/ESXi Configuration" > .env.example
-	@echo "VCENTER_HOST=your-vcenter-ip-or-hostname" >> .env.example
-	@echo "VCENTER_USER=administrator@vsphere.local" >> .env.example
-	@echo "VCENTER_PASSWORD=your-password" >> .env.example
-	@echo "" >> .env.example
-	@echo "# Optional VMware Configuration" >> .env.example
-	@echo "VCENTER_DATACENTER=your-datacenter-name" >> .env.example
-	@echo "VCENTER_CLUSTER=your-cluster-name" >> .env.example
-	@echo "VCENTER_DATASTORE=your-datastore-name" >> .env.example
-	@echo "VCENTER_NETWORK=VM Network" >> .env.example
-	@echo "" >> .env.example
-	@echo "# Security Settings" >> .env.example
-	@echo "VCENTER_INSECURE=true" >> .env.example
-	@echo "MCP_API_KEY=your-api-key-here" >> .env.example
-	@echo "" >> .env.example
-	@echo "# Logging Configuration" >> .env.example
-	@echo "MCP_LOG_LEVEL=INFO" >> .env.example
-	@echo ".env.example file created!"
-
-# Health check
-.PHONY: health
-health: ## Check container health
-	docker exec $(CONTAINER_NAME) python -c "import urllib.request; urllib.request.urlopen('http://localhost:8080')" && echo "✅ Health check passed" || echo "❌ Health check failed"
+.PHONY: check-config
+check-config: ## Validate Guardian Compose configuration without deploying
+	docker compose -f $(COMPOSE_FILE) config -q
 
 # Quick start
 .PHONY: quick-start
